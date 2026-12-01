@@ -18,7 +18,7 @@ final class VideoLayoutUITests: XCTestCase {
     @MainActor private func fixture(_ app: XCUIApplication) {
         let second = app.staticTexts["frameReadout"].exists
         if !app.buttons["importFixture"].firstMatch.isHittable {
-            app.buttons["videoOptions"].tap(); app.buttons["添加素材"].tap()
+            app.buttons["videoOptions"].tap(); app.collectionViews.buttons["添加素材"].firstMatch.tap()
         }
         XCTAssertTrue(app.buttons["importFixture"].firstMatch.waitForExistence(timeout: 5)); app.buttons["importFixture"].firstMatch.tap()
         XCTAssertTrue(app.staticTexts["frameReadout"].waitForExistence(timeout: 15))
@@ -161,7 +161,7 @@ final class VideoLayoutUITests: XCTestCase {
         shot("video-phone-landscape-focus")
         app.buttons["nextFrame"].tap(); app.buttons["previousFrame"].tap()
         XCUIDevice.shared.orientation = .portrait
-        wait("label == '横屏全屏'", on: app.buttons["analysisFullscreen"])
+        wait("label == '全屏'", on: app.buttons["analysisFullscreen"])
         XCTAssertEqual(app.staticTexts["frameReadout"].label, before)
         wait("label CONTAINS '1 个标注'", on: app.staticTexts["annotationCount"])
         shot("video-phone-portrait-restored")
@@ -178,7 +178,7 @@ final class VideoLayoutUITests: XCTestCase {
         shot("video-explicit-fullscreen")
         app.buttons["analysisFullscreen"].tap()
         XCUIDevice.shared.orientation = .portrait
-        wait("label == '横屏全屏'", on: app.buttons["analysisFullscreen"])
+        wait("label == '全屏'", on: app.buttons["analysisFullscreen"])
         XCTAssertEqual(app.staticTexts["frameReadout"].label, before)
         app.buttons["closeVideo"].tap()
         XCTAssertTrue(app.textFields["librarySearch"].waitForExistence(timeout: 5))

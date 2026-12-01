@@ -21,7 +21,7 @@ final class CoachInsightsUITests:XCTestCase {
         XCTAssertTrue(app.buttons["closeVideo"].waitForExistence(timeout: 8))
     }
     @MainActor func fixture(_ app:XCUIApplication) {
-        if !app.buttons.matching(identifier:"importFixture").firstMatch.isHittable { app.buttons["videoOptions"].tap();app.buttons["添加素材"].tap() }
+        if !app.buttons.matching(identifier:"importFixture").firstMatch.isHittable { app.buttons["videoOptions"].tap();app.collectionViews.buttons["添加素材"].firstMatch.tap() }
         let button=app.buttons.matching(identifier:"importFixture").firstMatch;XCTAssertTrue(button.waitForExistence(timeout:5));button.tap()
         XCTAssertTrue(app.staticTexts["frameReadout"].waitForExistence(timeout:20))
     }
@@ -123,7 +123,7 @@ final class CoachInsightsUITests:XCTestCase {
         XCTAssertTrue(app.navigationBars["Saved analysis"].waitForExistence(timeout:5))
         app.buttons["双视频对比"].tap();XCTAssertTrue(app.buttons["cancelVideoPicker"].waitForExistence(timeout:5));app.buttons["cancelVideoPicker"].tap()
         XCTAssertTrue(app.buttons["moreActions"].waitForExistence(timeout:5))
-        app.buttons["moreActions"].tap();app.buttons["导出分析"].tap();XCTAssertTrue(app.navigationBars["导出分析"].waitForExistence(timeout:5))
+        app.buttons["moreActions"].tap();app.collectionViews.buttons["导出分析"].firstMatch.tap();XCTAssertTrue(app.navigationBars["导出分析"].waitForExistence(timeout:5))
         app.navigationBars.buttons.element(boundBy:0).tap()
         fixture(app);XCUIDevice.shared.orientation = .landscapeLeft
         XCTAssertTrue(app.buttons["playPause"].isHittable);XCTAssertTrue(app.buttons["nextFrame"].isHittable);shot(app,"v101-landscape-player")
@@ -159,7 +159,9 @@ final class CoachInsightsUITests:XCTestCase {
         app.buttons["完成"].tap()
         app.buttons["poseTools"].tap();let limitations=app.staticTexts["poseLimitations"]
         XCTAssertTrue(limitations.waitForExistence(timeout:5));XCTAssertTrue(limitations.label.contains("辅助估算") && limitations.label.contains("高置信度也可能出错"))
-        let run=app.buttons["runPose"];XCTAssertTrue(run.isHittable);run.tap()
+        let run = app.buttons["runPose"]
+        for _ in 0..<3 where !run.isHittable { app.swipeUp() }
+        XCTAssertTrue(run.isHittable); run.tap()
         let status=app.descendants(matching:.any).matching(identifier:"poseStatus").firstMatch
         XCTAssertTrue(status.waitForExistence(timeout:10));waitLabel(status,"分析完成",timeout:30)
         app.buttons["完成"].tap()
@@ -170,7 +172,7 @@ final class CoachInsightsUITests:XCTestCase {
         if close.waitForExistence(timeout:5) { close.tap() } else { app.swipeDown() }
         XCTAssertEqual(XCTWaiter.wait(for:[XCTNSPredicateExpectation(predicate:NSPredicate(format:"exists == false"),object:share)],timeout:10),.completed)
         app.buttons["closeVideo"].tap();openRecord(app,"Full workflow");waitLabel(app.staticTexts["annotationCount"],"1 个标注")
-        app.buttons["moreActions"].tap();app.buttons["导出分析"].tap()
+        app.buttons["moreActions"].tap();app.collectionViews.buttons["导出分析"].firstMatch.tap()
         XCTAssertTrue(app.staticTexts["exportPoseLimitations"].waitForExistence(timeout:5));app.buttons["exportScreenshot"].tap();XCTAssertTrue(app.staticTexts["exportComplete"].waitForExistence(timeout:20))
         shot(app,"v101-export")
     }
@@ -190,7 +192,7 @@ final class CoachInsightsUITests:XCTestCase {
         XCUIDevice.shared.orientation = .landscapeLeft
         app.segmentedControls["comparisonLayout"].buttons["左右"].tap();XCTAssertTrue(play.isHittable);shot(app,"v101-comparison-landscape")
         XCUIDevice.shared.orientation = .portrait
-        app.navigationBars.buttons.element(boundBy:0).tap();XCTAssertTrue(app.buttons["playPause"].waitForExistence(timeout:5))
+        app.buttons["notebookBack"].tap();XCTAssertTrue(app.buttons["playPause"].waitForExistence(timeout:5))
     }
     @MainActor func testIPadWindowViewportChanges() throws {
         guard UIDevice.current.userInterfaceIdiom == .pad else { throw XCTSkip("iPad narrow-window scenario") }
@@ -270,6 +272,81 @@ final class CoachInsightsUITests:XCTestCase {
         shot(app,"v101-frame-hold-released")
         XCTAssertEqual(app.staticTexts["frameReadout"].label,stopped,"Frame stepping must stop on release")
     }
+    @MainActor func testSlowPlaybackAdvancesVisibleCanvasAfterRateChanges() throws {
+        let app = launch()
+        create(app, "Slow playback")
+        fixture(app)
+        for rate in ["0.5×", "0.25×", "0.1×", "0.05×"] {
+            app.buttons["playbackRate"].tap()
+            app.buttons[rate].firstMatch.tap()
+        }
+        let viewport = app.frame
+        let canvas = app.otherElements["analysisCanvas"].frame
+        let probe = CGPoint(x: canvas.midX - viewport.minX, y: canvas.midY - viewport.minY)
+        app.buttons["playPause"].tap()
+        let start = ProcessInfo.processInfo.systemUptime
+        var samples: [[Double]] = []
+        while ProcessInfo.processInfo.systemUptime - start < 8 {
+            let image = try XCTUnwrap(XCUIScreen.main.screenshot().image.cgImage)
+            let scale = CGFloat(image.width) / viewport.width
+            let center = CGRect(x: probe.x * scale - 5, y: probe.y * scale - 5, width: 10, height: 10)
+            let crop = try XCTUnwrap(image.cropping(to: center))
+            var rgba = [UInt8](repeating: 0, count: 4)
+            try rgba.withUnsafeMutableBytes { buffer in
+                let context = try XCTUnwrap(CGContext(data: buffer.baseAddress, width: 1, height: 1,
+                    bitsPerComponent: 8, bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+                context.draw(crop, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            }
+            samples.append([ProcessInfo.processInfo.systemUptime - start] + rgba.prefix(3).map(Double.init))
+            Thread.sleep(forTimeInterval: 0.22)
+        }
+        let trace = XCTAttachment(data: try JSONSerialization.data(withJSONObject: samples), uniformTypeIdentifier: "public.json")
+        trace.name = "slow-playback-screen-rgb"; trace.lifetime = .keepAlways; add(trace)
+        let colors = samples.map { Array($0.dropFirst()) }
+        XCTAssertGreaterThan(Set(colors).count, 3)
+        XCTAssertTrue(colors.allSatisfy { ($0.max() ?? 0) > 35 })
+        var previousChange = try XCTUnwrap(samples.first?[0])
+        for (previous, sample) in zip(samples, samples.dropFirst()) where previous.dropFirst() != sample.dropFirst() {
+            XCTAssertLessThan(sample[0] - previousChange, 5, "Canvas stopped changing during slow playback")
+            previousChange = sample[0]
+        }
+        XCTAssertLessThan(try XCTUnwrap(samples.last?[0]) - previousChange, 5)
+    }
+
+    @MainActor func testDeniedPhotoSaveKeepsExportAndSourceAfterRelaunch() throws {
+        XCUIApplication().resetAuthorizationStatus(for: .photos)
+        let app = launch()
+        create(app, "Photo save recovery")
+        fixture(app)
+        app.buttons["nextFrame"].tap()
+        waitLabel(app.staticTexts["frameReadout"], "第 2 /")
+        app.buttons["moreActions"].tap()
+        app.collectionViews.buttons["导出分析"].firstMatch.tap()
+        app.buttons["exportScreenshot"].tap()
+        XCTAssertTrue(app.staticTexts["exportComplete"].waitForExistence(timeout: 15))
+        app.buttons["保存到相册"].tap()
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        if springboard.alerts.firstMatch.waitForExistence(timeout: 3) {
+            let deny = springboard.alerts.buttons.matching(NSPredicate(
+                format: "label IN %@", ["Don’t Allow", "Don't Allow", "不允许"])).firstMatch
+            XCTAssertTrue(deny.exists)
+            deny.tap()
+        }
+        XCTAssertTrue(app.buttons["重试保存到相册"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["shareExport"].exists)
+        XCTAssertTrue(app.staticTexts["exportComplete"].exists)
+        let result = XCTAttachment(screenshot: app.screenshot())
+        result.name = "Photo permission denied, export retained"
+        result.lifetime = .keepAlways
+        add(result)
+        app.terminate()
+        app.launchArguments = ["--ui-testing"]
+        app.launch()
+        openRecord(app, "Photo save recovery")
+        waitLabel(app.staticTexts["frameReadout"], "第 2 /")
+    }
+
     @MainActor func testOptionalImportFirstPhotosFlow() throws {
         let app=launch();app.buttons["rootPhotos"].tap()
         let cell=app.images.matching(identifier:"PXGGridLayout-Info").firstMatch

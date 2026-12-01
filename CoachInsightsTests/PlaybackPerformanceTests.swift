@@ -44,13 +44,20 @@ import UIKit
         for sample in ["1080p", "4K"] {
             let session = try repo.create(name: sample, sport: .batting)
             let source: URL
-            if sample == "4K", let real = Bundle(for: Self.self).url(forResource: "Regression", withExtension: "mov") { source = real }
+            if sample == "4K" {
+                source = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "Regression", withExtension: "mov"),
+                                       "A 4K measurement requires the local Regression.mov fixture")
+            }
             else {
                 source = root.appendingPathComponent(sample+".mov")
                 try await BenchmarkFixture.video(at: source, times: (0..<120).map{Double($0)/60}, duration: 2, size: CGSize(width:1920,height:1080))
             }
             print("BENCH generated",sample)
             let imported = try await repo.importVideo(source, into: session)
+            if sample == "4K" {
+                let size = try imported.metadata().displaySize
+                XCTAssertGreaterThanOrEqual(max(size.width, size.height), 3840)
+            }
             print("BENCH imported",sample)
             var w = AnalysisWorkspace(session: session, repository: repo)
             for i in 0..<20 {
@@ -120,6 +127,107 @@ import UIKit
         let data=try JSONSerialization.data(withJSONObject:report,options:[.prettyPrinted,.sortedKeys])
         try data.write(to:URL.documentsDirectory.appendingPathComponent("playback-performance.json"))
         XCTAssertTrue(failures.isEmpty)
+        #endif
+    }
+
+    func testFirstAdvancedFrameAtFixedRate() async throws {
+        #if DEBUG
+        throw XCTSkip("Measure decoded playback startup in a Release test host")
+        #else
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let repo = try LibraryRepository(root: root.appendingPathComponent("Library"))
+        BenchmarkFixture.cleanAfterHostWork(self, root: root, repository: repo)
+        let ordinary = root.appendingPathComponent("1080p.mov")
+        try await BenchmarkFixture.video(at: ordinary, times: (0..<120).map { Double($0)/60 },
+            duration: 2, size: CGSize(width: 1920, height: 1080))
+        let real = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "Regression", withExtension: "mov"))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene), controller = UIViewController()
+        window.rootViewController = controller; window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil }
+        let canvas = AnalysisCanvasView(frame: CGRect(x: 0, y: 30, width: 320, height: 240))
+        controller.view.addSubview(canvas)
+        var timings: [String: [Double]] = [:], pauses: [String: [Double]] = [:]
+        var timeouts: [String: Int] = [:], attempts: [String: Int] = [:]
+        for (size, url) in [("1080p", ordinary), ("4K", real)] {
+            let session = try repo.create(name: size, sport: .pitching)
+            let asset = try await repo.importVideo(url, into: session)
+            let editor = AnalysisWorkspace(session: session, repository: repo)
+            await editor.reload()
+            let metadata = try asset.metadata()
+            let player = try XCTUnwrap(editor.playback?.player)
+            let item = try XCTUnwrap(player.currentItem)
+            canvas.playerLayer.player = player
+            canvas.imageSize = metadata.displaySize
+            for (overlay, speed) in [("plain",1.0), ("annotations",1.0), ("pose",1.0), ("plain",0.05)] {
+                editor.snapshot.annotations = overlay == "plain" ? [] : (0..<20).map { n in
+                    Annotation(videoID: asset.id, kind: "line", points: [.init(x: 0.1, y: Double(n)/30),
+                        .init(x: 0.9, y: Double(n)/30)], range: editor.clip)
+                }
+                editor.snapshot.poseResults = overlay == "pose" ? [PoseResult(videoID: asset.id, contentHash: asset.contentHash,
+                    settings: editor.poseSettings, analyzedRange: editor.clip, frames: metadata.timeline.frames.map {
+                        PoseFrame(time: $0.presentationTime, joints: BenchmarkFixture.poseJoints)
+                    })] : []
+                let key = size + "." + overlay + "." + String(speed)
+                for i in 0..<30 {
+                    if timeouts[key, default: 0] >= 3 { break }
+                    attempts[key, default: 0] += 1
+                    let index = (3 * i) % 11
+                    editor.seek(frame: index)
+                    let limit = CACurrentMediaTime() + 3
+                    while editor.frame?.index != index && CACurrentMediaTime() < limit {
+                        try await Task.sleep(for: .milliseconds(2))
+                    }
+                    XCTAssertEqual(editor.frame?.index, index)
+                    editor.rate = speed
+                    canvas.image = editor.frame?.image
+                    canvas.annotations = editor.visibleAnnotations; canvas.pose = editor.currentPose
+                    let output = AVPlayerItemVideoOutput(pixelBufferAttributes: nil)
+                    item.add(output)
+                    let initial = metadata.timeline.frames[index].presentationTime.seconds
+                    let next = metadata.timeline.frames[index+1].presentationTime.seconds
+                    let start = CACurrentMediaTime()
+                    editor.play()
+                    var advanced = false
+                    while CACurrentMediaTime() - start < 3 {
+                        canvas.live = editor.playing
+                        canvas.setNeedsLayout(); canvas.layoutIfNeeded()
+                        let t = player.currentTime()
+                        var pts = CMTime.invalid
+                        if output.hasNewPixelBuffer(forItemTime: t),
+                           output.copyPixelBuffer(forItemTime: t, itemTimeForDisplay: &pts) != nil,
+                           pts.isNumeric, pts.seconds >= (initial + next)/2, abs(pts.seconds-t.seconds) < 0.05 {
+                            timings[key, default: []].append((CACurrentMediaTime()-start)*1000)
+                            advanced = true
+                            break
+                        }
+                        try await Task.sleep(for: .milliseconds(3))
+                    }
+                    if !advanced { timeouts[key, default: 0] += 1 }
+                    let pauseStart = CACurrentMediaTime()
+                    editor.pause()
+                    let pauseLimit = pauseStart + 3
+                    while editor.frame?.index != editor.frameIndex && CACurrentMediaTime() < pauseLimit {
+                        try await Task.sleep(for: .milliseconds(2))
+                    }
+                    XCTAssertEqual(editor.frame?.index, editor.frameIndex)
+                    canvas.live = false; canvas.image = editor.frame?.image
+                    canvas.annotations = editor.visibleAnnotations; canvas.pose = editor.currentPose
+                    canvas.setNeedsLayout(); canvas.layoutIfNeeded(); canvas.setNeedsDisplay()
+                    CATransaction.flush()
+                    try await Task.sleep(for: .milliseconds(17))
+                    _ = UIGraphicsImageRenderer(size: canvas.bounds.size).image { canvas.layer.render(in: $0.cgContext) }
+                    pauses[key, default: []].append((CACurrentMediaTime()-pauseStart)*1000)
+                    item.remove(output)
+                }
+            }
+            editor.stopAndSave(); canvas.playerLayer.player = nil
+        }
+        let report: [String: Any] = ["rawMS": timings, "pauseMS": pauses, "timeouts": timeouts, "attempts": attempts, "plannedPerCondition": 30]
+        try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
+            .write(to: URL.documentsDirectory.appendingPathComponent("playback-startup.json"), options: .atomic)
+        XCTAssertTrue(timeouts.values.allSatisfy { $0 == 0 }, String(describing: timeouts))
         #endif
     }
 }
