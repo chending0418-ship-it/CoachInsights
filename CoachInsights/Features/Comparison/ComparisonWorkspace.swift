@@ -20,6 +20,7 @@ import AVFoundation
     private var dual:DualPlaybackCoordinator?
     private var task:Task<Void,Never>?
     private var ticker:Task<Void,Never>?
+    private var replacementRequests: [Bool: UUID] = [:]
     init(session:AnalysisSession,repository:LibraryRepository) {
         self.session=session;self.repository=repository
         left=AnalysisWorkspace(session:session,repository:repository);right=AnalysisWorkspace(session:session,repository:repository)
@@ -35,7 +36,9 @@ import AVFoundation
         }
     }
     func load(initialVideoID:UUID?=nil,secondVideoID:UUID?=nil) async {
+        replacementRequests.removeAll()
         pause()
+        dual = nil
         do {
             await left.reload(openVideo:false);await right.reload(openVideo:false)
             let snapshot=try session.snapshot()
@@ -106,15 +109,45 @@ import AVFoundation
         save()
     }
     func resumeFrames() { left.resumeFrame();right.resumeFrame() }
-    func shutdown() async { let pending=[task,ticker].compactMap{$0};pause();for worker in pending { await worker.value };await left.shutdown();await right.shutdown();save();task=nil;ticker=nil }
-    func stopAndSave() { pause();left.stopAndSave();right.stopAndSave();save() }
-    func replace(_ id:UUID,isLeft:Bool) async {
-        pause();if isLeft { await left.select(id) } else { await right.select(id) }
-        guard var setup,let metadata=(isLeft ? left.metadata:right.metadata) else { return }
-        let clip=ClipRange(start:metadata.timeline.frames[0].presentationTime,end:metadata.timeline.duration)
-        if isLeft { setup.leftVideoID=id;setup.leftAnchor=clip.start;setup.leftClip=clip;setup.leftView=ViewSettings();left.snapshot.views[left.key]=setup.leftView;left.snapshot.clips[left.key]=clip }
-        else { setup.rightVideoID=id;setup.rightAnchor=clip.start;setup.rightClip=clip;setup.rightView=ViewSettings();right.snapshot.views[right.key]=setup.rightView;right.snapshot.clips[right.key]=clip }
-        self.setup=setup;rebuild();seek(0);save()
+    func shutdown() async { replacementRequests.removeAll();let pending=[task,ticker].compactMap{$0};pause();for worker in pending { await worker.value };await left.shutdown();await right.shutdown();save();task=nil;ticker=nil }
+    func stopAndSave() { replacementRequests.removeAll();pause();left.stopAndSave();right.stopAndSave();save() }
+    func replace(_ id: UUID, isLeft: Bool) async {
+        guard setup != nil else { return }
+        pause()
+        let request = UUID()
+        replacementRequests[isLeft] = request
+        let candidate = AnalysisWorkspace(session: session, repository: repository)
+        candidate.externallyClocked = true
+        // A speculative channel must never save the shared session on cancellation.
+        candidate.externalSave = { _ in }
+        await candidate.reload(openVideo: false)
+        await candidate.select(id)
+        guard replacementRequests[isLeft] == request else { await candidate.shutdown(); return }
+        replacementRequests[isLeft] = nil
+        guard var setup, let metadata = candidate.metadata else {
+            issue = candidate.issue ?? StorageFailure.missingMedia.localizedDescription
+            await candidate.shutdown()
+            return
+        }
+
+        pause()
+        let previous = isLeft ? left : right
+        let clip = ClipRange(start: metadata.timeline.frames[0].presentationTime, end: metadata.timeline.duration)
+        let view = ViewSettings()
+        candidate.snapshot.views[candidate.key] = view
+        candidate.snapshot.clips[candidate.key] = clip
+        if isLeft {
+            setup.leftVideoID = id; setup.leftAnchor = clip.start; setup.leftClip = clip; setup.leftView = view
+            left = candidate
+        } else {
+            setup.rightVideoID = id; setup.rightAnchor = clip.start; setup.rightClip = clip; setup.rightView = view
+            right = candidate
+        }
+        self.setup = setup
+        candidate.externalSave = { [weak self] in self?.viewChanged($0, isLeft: isLeft) }
+        previous.externalSave = { _ in }
+        rebuild(); seek(0); save()
+        await previous.shutdown()
     }
     func anchor(isLeft:Bool) {
         pause();guard var setup else { return }
@@ -219,7 +252,14 @@ import AVFoundation
         self.setup=setup;save()
     }
     private func rebuild() {
-        guard let setup,let a=left.playback,let b=right.playback else { return }
+        guard let setup else { dual = nil; return }
+        guard let a = left.playback, let b = right.playback else {
+            dual = nil
+            let side = left.playback == nil ? "A" : "B"
+            let reason = (left.playback == nil ? left.issue : right.issue) ?? StorageFailure.missingMedia.localizedDescription
+            issue = "\(side) 路素材无法打开。\(reason)"
+            return
+        }
         let clock=ComparisonClock(leftAnchor:setup.leftAnchor.seconds,rightAnchor:setup.rightAnchor.seconds,
                                   leftRange:setup.leftClip.start.seconds...setup.leftClip.end.seconds,
                                   rightRange:setup.rightClip.start.seconds...setup.rightClip.end.seconds)

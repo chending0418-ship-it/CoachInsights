@@ -160,7 +160,7 @@ struct ComparisonEditor:View {
             HStack(spacing: 8) {
                 Button { workspace.loop.toggle() } label: { Image(systemName:"repeat").frame(width:44,height:44).foregroundStyle(workspace.loop ? Theme.rose:.white) }.accessibilityLabel("切换循环")
                 FrameStepButton(direction:-1) { workspace.step(-1) }
-                Button { if workspace.playing { workspace.pause();workspace.seek(workspace.time) } else { workspace.play() } } label: { Image(systemName:workspace.playing ? "pause.fill":"play.fill").font(.title2).frame(width:44,height:44) }.accessibilityLabel(workspace.playing ? "暂停":"联动播放").accessibilityIdentifier("comparisonPlay")
+                Button { if workspace.playing { workspace.pause();workspace.seek(workspace.time) } else { workspace.play() } } label: { Image(systemName:workspace.playing ? "pause.fill":"play.fill").font(.title2).frame(width:44,height:44) }.accessibilityLabel(workspace.playing ? "暂停":"联动播放").accessibilityIdentifier("comparisonPlay").disabled(workspace.range == nil)
                 FrameStepButton(direction:1) { workspace.step(1) }
                 if wide { sharedSlider } else { Spacer(minLength: 0) }
                 Menu { Picker("速度",selection:Binding(get:{workspace.setup?.rate ?? 1},set:{workspace.setRate($0)})) { ForEach([1.0,0.5,0.25,0.1,0.05],id:\.self) { Text("\($0.formatted())×").tag($0) } } } label: { Text("\((workspace.setup?.rate ?? 1).formatted())×").frame(minWidth:44,minHeight:44) }

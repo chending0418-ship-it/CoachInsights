@@ -8,7 +8,10 @@ import SwiftData
     let thumbnails:ThumbnailStore
     private let inspector = MediaInspector()
     private var importingSessions: Set<UUID> = []
-    init(root: URL, inMemory: Bool = false, availableBytes: (@Sendable () throws -> Int64)? = nil) throws {
+    private let commitSnapshot: (ModelContext) throws -> Void
+    init(root: URL, inMemory: Bool = false, availableBytes: (@Sendable () throws -> Int64)? = nil,
+         commitSnapshot: @escaping (ModelContext) throws -> Void = { try $0.save() }) throws {
+        self.commitSnapshot = commitSnapshot
         files = try LocalFileStore(root: root.appendingPathComponent("Files"), availableBytes: availableBytes)
         thumbnails=try ThumbnailStore(directory:root.appendingPathComponent("Files/Cache/Thumbnails"))
         var localRoot = root
@@ -44,7 +47,7 @@ import SwiftData
         guard Set(snapshot.videoIDs).isSubset(of: known) else { throw StorageFailure.invalidRecord }
         let encoded = try JSONEncoder().encode(snapshot)
         session.snapshotData = encoded; session.updatedAt = Date()
-        do { try context.save() } catch { context.rollback(); throw error }
+        do { try commitSnapshot(context) } catch { context.rollback(); throw error }
     }
     func rename(_ session: AnalysisSession, to name: String) throws {
         session.name = cleanName(name); session.updatedAt = Date()
